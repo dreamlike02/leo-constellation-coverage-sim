@@ -1,0 +1,39 @@
+{
+  "iridium": {
+    "display_name": "Iridium",
+    "source_url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=iridium-NEXT&FORMAT=TLE",
+    "group": "iridium-NEXT",
+    "fetched_at_utc": "2026-10-26T18:25:27Z",
+    "count": 80,
+    "epoch_min_utc": "2026-10-07T00:17:47Z",
+    "epoch_max_utc": "2026-10-26T07:45:26Z"
+  },
+  "oneweb": {
+    "display_name": "OneWeb",
+    "source_url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=oneweb&FORMAT=TLE",
+    "group": "oneweb",
+    "fetched_at_utc": "2026-10-26T18:25:51Z",
+    "count": 651,
+    "epoch_min_utc": "2026-10-22T12:52:52Z",
+    "epoch_max_utc": "2026-10-26T07:49:49Z"
+  },
+  "starlink": {
+    "display_name": "Starlink",
+    "source_url": "https://celestrak.org/NORAD/elements/gp.php?NAME=STARLINK&FORMAT=TLE",
+    "group": "starlink",
+    "note": "GROUP=starlink 受 CelesTrak 每 2 小时限流，改用等价的 NAME=STARLINK 查询获取同一批 GP 数据",
+    "fetched_at_utc": "2026-10-26T18:31:55Z",
+    "count": 10638,
+    "epoch_min_utc": "2026-10-20T05:52:09Z",
+    "epoch_max_utc": "2026-10-26T16:36:21Z"
+  },
+  "iss": {
+    "display_name": "ISS (ZARYA)",
+    "source_url": "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE",
+    "group": "CATNR=25544",
+    "fetched_at_utc": "2026-10-26T18:25:54Z",
+    "count": 1,
+    "epoch_min_utc": "2026-10-26T05:01:03Z",
+    "epoch_max_utc": "2026-10-26T05:01:03Z"
+  }
+}

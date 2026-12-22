@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.pytest_tmp/
+.pylibs/
+.venv/
+venv/
+
+# Local work products (not part of the public repository)
+snapshots/
+submissions/
+deliverables/
+*.docx
+*.zip
+
+# IDE and temporary files
+.idea/
+.vscode/
+*.part
+*.log

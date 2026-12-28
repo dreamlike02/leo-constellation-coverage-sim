@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import subprocess
 import sys
@@ -83,3 +84,33 @@ class TestM2Cli:
 
     def test_requires_source(self):
         assert run_cli().returncode == 2
+
+    def test_mixed_batch_keeps_errors_and_exports_station_vectors(self, tmp_path):
+        path = ROOT / "data/tle/starlink.tle"
+        src = path.read_text(encoding="utf-8").splitlines()
+        i = next(j for j, line in enumerate(src) if line.startswith("1 48582"))
+        mixed = tmp_path / "mixed.tle"
+        mixed.write_text("\n".join(src[:3] + src[i-1:i+2]) + "\n", encoding="utf-8")
+        out, table = tmp_path / "m2.json", tmp_path / "m2.csv"
+        result = run_cli("-f", str(mixed), "--at", "2026-10-27T11:36:21.197664Z",
+                         "--json", str(out), "--csv", str(table))
+        assert result.returncode == 0, result.stderr
+        assert "SGP4 error" in result.stdout and "1/2" in result.stderr
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["failed"] == 1
+        good, bad = data["satellites"]
+        assert bad["error_code"] and bad["norad_id"] == 48582
+        xyz = [good[f"ecef_{k}_km"] for k in ("x", "y", "z")]
+        enu = [good[f"enu_{k}_km"] for k in ("east", "north", "up")]
+        assert math.dist(xyz, data["station"]["ecef_km"]) == pytest.approx(good["range_km"])
+        assert math.hypot(*enu) == pytest.approx(good["range_km"])
+        assert math.degrees(math.asin(enu[2] / good["range_km"])) == pytest.approx(good["elevation_deg"])
+        assert math.degrees(math.atan2(enu[0], enu[1])) % 360 == pytest.approx(good["azimuth_deg"])
+        with table.open(encoding="utf-8", newline="") as fh:
+            row, failed = csv.DictReader(fh)
+        for key in good:
+            if key.startswith(("ecef_", "enu_")):
+                assert float(row[key]) == pytest.approx(good[key], abs=1e-6)
+                assert failed[key] == ""
+        assert int(failed["error_code"]) == bad["error_code"]
+        assert failed["error_message"] == bad["error_message"]

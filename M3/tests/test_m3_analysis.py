@@ -92,6 +92,9 @@ class TestDoppler:
         payload, series = run_m3("iridium", tmp_path, step=5.0, freq=1.621e9)
         best = max(payload["passes"], key=lambda p: p["max_elevation_deg"])
         rows = list(csv.DictReader(open(series, encoding="utf-8")))
+        assert "doppler_rate_hz_s" in rows[0]
+        assert best["peak_abs_doppler_rate_hz_s"] > 0
+        assert best["peak_elevation_utc"] != best["tca_utc"]
         times = np.array([
             np.datetime64(r["time_utc"].replace("Z", "")) for r in rows
         ])

@@ -29,9 +29,9 @@ class TestRevisit:
     def test_two_intervals(self):
         visible = np.array([0, 1, 1, 0, 0, 1, 1, 0], dtype=bool)
         mean, mx = revisit_statistics(visible, step_s=60)
-        # 第一段结束于索引 2，第二段开始于索引 5 → 间隔 3 步 = 180 s
-        assert mean == pytest.approx(180.0)
-        assert mx == pytest.approx(180.0)
+        # 两个不可见采样点，按采样区间中点界定切换时刻
+        assert mean == pytest.approx(120.0)
+        assert mx == pytest.approx(120.0)
 
     def test_never_visible(self):
         mean, mx = revisit_statistics(np.zeros(10, dtype=bool), 60)

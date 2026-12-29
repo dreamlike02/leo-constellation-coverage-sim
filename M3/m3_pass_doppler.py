@@ -11,9 +11,9 @@ import argparse
 import csv
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional
 
 _ROOT = Path(__file__).resolve().parent.parent
 for _p in (_ROOT, _ROOT / ".pylibs"):
@@ -23,11 +23,8 @@ for _p in (_ROOT, _ROOT / ".pylibs"):
 import numpy as np  # noqa: E402
 
 from spg.catalogue import CONSTELLATIONS, CatalogError, load_constellation  # noqa: E402
-from spg.geometry import (  # noqa: E402
-    C_KM_S, DEFAULT_STATION, Station, look_angles, teme_to_ecef,
-)
-from spg.passes import Pass, bisect_zero, find_passes  # noqa: E402
-from spg.propagate import SGP4Propagator  # noqa: E402
+from spg.geometry import C_KM_S, DEFAULT_STATION, Station  # noqa: E402
+from spg.tracking import Track, doppler_series  # noqa: E402
 from spg.timeutils import parse_utc  # noqa: E402
 from spg.tle import TLE, TLEError, load_tle_file  # noqa: E402
 
@@ -103,68 +100,21 @@ def run(args) -> int:
     record = _load_satellite(args)
     station = Station.parse(args.station)
     start = parse_utc(args.start) if args.start else record.epoch
-    prop = SGP4Propagator(record)
 
     n = int(args.hours * 3600.0 / args.step) + 1
     times = [start + timedelta(seconds=args.step * i) for i in range(n)]
 
-    def geometry(when: datetime):
-        state = prop.propagate_strict(when)
-        r, v = teme_to_ecef(state.position_km, state.velocity_km_s, when)
-        return look_angles(r, v, station)
-
-    elevations, azimuths, ranges, rates, doplers = [], [], [], [], []
-    failed = 0
-    for when in times:
-        state = prop.propagate(when)
-        if not state.ok:
-            failed += 1
-            elevations.append(-90.0)
-            azimuths.append(0.0)
-            ranges.append(np.nan)
-            rates.append(np.nan)
-            doplers.append(np.nan)
-            continue
-        r, v = teme_to_ecef(state.position_km, state.velocity_km_s, when)
-        look = look_angles(r, v, station)
-        elevations.append(look.elevation_deg)
-        azimuths.append(look.azimuth_deg)
-        ranges.append(look.range_km)
-        rates.append(look.range_rate_km_s)
-        doplers.append(-args.freq * look.range_rate_km_s / C_KM_S)
-
-    elevations = np.array(elevations)
-    passes = find_passes(
-        times, elevations, threshold_deg=args.min_elev,
-        evaluator=lambda t: geometry(t).elevation_deg, tol_s=0.05,
-    )
-    # 用“距离变化率过零”重定位 TCA：比直接找仰角极大值更稳健
-    # （高仰角过境的仰角曲线顶部很平，黄金分割容易提前收敛）。
-    refined = []
-    for p in passes:
-        try:
-            rr_aos = geometry(p.aos).range_rate_km_s
-            rr_los = geometry(p.los).range_rate_km_s
-            if rr_aos < 0.0 < rr_los:
-                tca = bisect_zero(
-                    lambda t: geometry(t).range_rate_km_s, p.aos, p.los
-                )
-                refined.append(Pass(p.aos, tca, p.los,
-                                    geometry(tca).elevation_deg, p.threshold_deg))
-                continue
-        except ValueError:
-            pass
-        refined.append(p)
-    passes = refined
-
+    track = Track(record, times, station)
+    look = track.look
+    shift, drift = doppler_series(look.range_rate_km_s, args.freq, args.step)
     rows = []
-    for p in passes:
-        look_tca = geometry(p.tca)
-        look_aos = geometry(p.aos)
-        look_los = geometry(p.los)
+    for p in track.passes(args.min_elev):
+        look_tca = track.at(p.tca)
+        look_aos = track.at(p.aos)
+        look_los = track.at(p.los)
         mask = np.array([p.aos <= t <= p.los for t in times])
-        seg = np.abs(np.array(doplers)[mask])
-        peak = float(np.nanmax(seg)) if seg.size and np.isfinite(seg).any() else float("nan")
+        peak = float(np.max(np.abs(shift[mask])))
+        drift_values = np.abs(drift[mask & np.isfinite(drift)])
         row = p.to_dict()
         row.update({
             "azimuth_aos_deg": round(look_aos.azimuth_deg, 3),
@@ -173,6 +123,10 @@ def run(args) -> int:
             "range_tca_km": round(look_tca.range_km, 3),
             "range_rate_tca_km_s": round(look_tca.range_rate_km_s, 6),
             "doppler_tca_hz": round(-args.freq * look_tca.range_rate_km_s / C_KM_S, 2),
+            "elevation_at_tca_deg": round(look_tca.elevation_deg, 6),
+            "doppler_at_peak_elevation_hz": round(
+                -args.freq * track.at(p.peak_time).range_rate_km_s / C_KM_S, 2),
+            "peak_abs_doppler_rate_hz_s": round(float(drift_values.max()), 3) if drift_values.size else None,
             "peak_abs_doppler_hz": round(peak, 1),
         })
         rows.append(row)
@@ -191,7 +145,7 @@ def run(args) -> int:
         },
         "freq_hz": args.freq,
         "pass_count": len(rows),
-        "failed_samples": failed,
+        "failed_samples": int(track.failed.sum()),
         "passes": rows,
     }
     if args.json_path:
@@ -202,14 +156,18 @@ def run(args) -> int:
         with open(args.series_path, "w", encoding="utf-8", newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(["time_utc", "elevation_deg", "azimuth_deg",
-                             "range_km", "range_rate_km_s", "doppler_hz"])
-            for t, el, az, rng, rr, dop in zip(
-                times, elevations, azimuths, ranges, rates, doplers
+                             "range_km", "range_rate_km_s", "doppler_hz", "doppler_rate_hz_s"])
+            for t, el, az, rng, rr, dop, rate in zip(
+                times, look.elevation_deg, look.azimuth_deg, look.range_km,
+                look.range_rate_km_s, shift, drift
             ):
                 writer.writerow([
                     t.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-                    f"{el:.6f}", f"{az:.6f}", f"{rng:.6f}", f"{rr:.9f}", f"{dop:.3f}",
+                    f"{el:.6f}", f"{az:.6f}", f"{rng:.6f}", f"{rr:.9f}", f"{dop:.3f}", f"{rate:.6f}",
                 ])
+    if track.failed.any():
+        print(f"[警告] {int(track.failed.sum())}/{len(times)} 个时刻传播失败，"
+              "已排除无效样本。", file=sys.stderr)
     if not args.quiet:
         print(
             f"# M3  {record.name} (NORAD {record.norad_id})  "
@@ -218,6 +176,8 @@ def run(args) -> int:
         )
         if rows:
             print(_table(rows))
+        elif track.failed.all():
+            print("（没有有效轨道样本，无法判断过境）")
         else:
             print("（该时段内没有仰角超过门限的过境）")
     return EXIT_OK

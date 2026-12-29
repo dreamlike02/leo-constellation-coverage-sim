@@ -13,6 +13,8 @@ venv/
 snapshots/
 submissions/
 deliverables/
+/docs/report/
+/docs/presentation/
 *.docx
 *.zip
 

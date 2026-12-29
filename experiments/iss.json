@@ -1,0 +1,10 @@
+{
+  "source": "https://celestrak.org/software/SGP4/satellite.js",
+  "sha256": "48c444c7e07893429e559ec2c93ab555c5a36799b7b2a268d100bd4fb34b2366",
+  "epoch": "2026-10-26T05:01:03.508032+00:00",
+  "n": 1441,
+  "max_m": 1.937757382290986e-07,
+  "p95_m": 9.661048672786953e-08,
+  "mean_m": 1.81120721678212e-08,
+  "max_minute": 1077
+}

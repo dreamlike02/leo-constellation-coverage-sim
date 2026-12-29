@@ -24,6 +24,7 @@ from spg.geometry import (  # noqa: E402
     Station,
     doppler_hz,
     ecef_to_geodetic,
+    enu_rotation,
     look_angles,
     teme_to_ecef,
 )
@@ -75,6 +76,12 @@ def _table(rows: List[dict]) -> str:
     )
     lines = [head, "-" * len(head)]
     for i, row in enumerate(rows, 1):
+        if row.get("error_code"):
+            lines.append(
+                f"{i:>3}  {row['name'][:20]:<20} {row['norad_id']:>6} "
+                f"SGP4 error {row['error_code']}  {row['error_message']}"
+            )
+            continue
         dop = f"{row['doppler_hz']:>9.1f}" if row.get("doppler_hz") is not None else f"{'-':>9}"
         lines.append(
             f"{i:>3}  {row['name'][:20]:<20} {row['norad_id']:>6} "
@@ -96,6 +103,8 @@ def run(args) -> int:
         records = records[: args.limit]
 
     rows = []
+    station_xyz = station.ecef_km
+    to_enu = enu_rotation(station.lat_deg, station.lon_deg)
     failed = 0
     for record in records:
         state = SGP4Propagator(record).propagate(when)
@@ -110,10 +119,18 @@ def run(args) -> int:
         r_ecef, v_ecef = teme_to_ecef(state.position_km, state.velocity_km_s, when)
         look = look_angles(r_ecef, v_ecef, station)
         sub = ecef_to_geodetic(r_ecef)
+        # Satellite ECEF is geocentric. ENU describes the station-to-satellite vector.
+        enu = to_enu @ (r_ecef - station_xyz)
         row = {
             "name": record.name,
             "norad_id": record.norad_id,
             "tle_epoch_utc": record.epoch_iso,
+            "ecef_x_km": float(r_ecef[0]),
+            "ecef_y_km": float(r_ecef[1]),
+            "ecef_z_km": float(r_ecef[2]),
+            "enu_east_km": float(enu[0]),
+            "enu_north_km": float(enu[1]),
+            "enu_up_km": float(enu[2]),
             "latitude_deg": float(sub[0]),
             "longitude_deg": float(sub[1]),
             "alt_km": float(sub[2]),
@@ -149,13 +166,13 @@ def run(args) -> int:
         fields = [
             "name", "norad_id", "subpoint_lat_deg", "subpoint_lon_deg", "alt_km",
             "elevation_deg", "azimuth_deg", "range_km", "range_rate_km_s", "doppler_hz",
+            "ecef_x_km", "ecef_y_km", "ecef_z_km",
+            "enu_east_km", "enu_north_km", "enu_up_km", "error_code", "error_message",
         ]
         with open(args.csv_path, "w", encoding="utf-8", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=fields)
             writer.writeheader()
             for row in rows:
-                if row.get("error_code"):
-                    continue
                 writer.writerow({
                     k: (f"{row[k]:.6f}" if isinstance(row.get(k), float) else row.get(k))
                     for k in fields

@@ -1,0 +1,32 @@
+* { box-sizing: border-box }
+body { margin: 0; background: #eef3f6; color: #12324a; font: 14px "Segoe UI","Microsoft YaHei",sans-serif }
+.dashboard { max-width: 1610px; margin: auto; padding: 20px 3vw }
+header, .controls, .cards, .plots { display: grid; align-items: center; gap: 14px }
+header { grid-template-columns: 1fr auto; margin-bottom: 16px }
+h1 { font-size: 24px; margin: 4px 0 0 }
+header small { letter-spacing: 2px; color: #00746a; font-weight: bold }
+.meta { text-align: right; line-height: 1.65 }
+.meta, .status, footer, p, .cards small { color: #526d80; font-size: 12px }
+.controls, .panel, .cards > div { background: white; border: 1px solid #d9e3e9; border-radius: 10px; padding: 14px 18px; min-width: 0 }
+.controls { grid-template-columns: 1fr 1.25fr 2.5fr 90px }
+.controls > div { min-width: 0 }
+.controls label, .cards label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px }
+button#play { cursor: pointer; border: 0; border-radius: 6px; background: #006f68; color: white; height: 38px; font-weight: bold }
+button#play:hover { background: #07544f }
+.status, footer { margin: 12px 2px; font-variant-numeric: tabular-nums }
+.cards { grid-template-columns: repeat(4,1fr); margin-bottom: 14px }
+.cards strong { display: block; font-size: 24px; font-variant-numeric: tabular-nums; margin-bottom: 4px }
+.cards > div:first-child strong { color: #00756b }
+.plots { grid-template-columns: 1.65fr minmax(410px,1fr); align-items: stretch }
+.panel { padding: 6px 12px; overflow: hidden }
+h3 { font-size: 14px; padding: 0 4px; margin: 8px 0 12px }
+@media (max-width: 960px) {
+    .controls, .cards { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .plots { grid-template-columns: 100% }
+}
+@media (max-width: 620px) {
+    .controls, header { grid-template-columns: 100% }
+    .meta { text-align: left }
+    .cards strong { font-size: 20px }
+    .controls, .cards > div { padding: 12px }
+}

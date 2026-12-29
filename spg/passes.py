@@ -21,10 +21,13 @@ class Pass:
     """一次过境。"""
 
     aos: datetime          # 升起（仰角穿越阈值）
-    tca: datetime          # 最高仰角时刻
+    tca: datetime          # 有距离变化率时为可见区间内最近时刻，否则以仰角峰值估计
     los: datetime          # 落下
     max_elevation_deg: float
     threshold_deg: float = 0.0
+    peak_time: datetime | None = None
+    clipped_start: bool = False
+    clipped_end: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -35,6 +38,9 @@ class Pass:
             "aos_utc": self.aos.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "tca_utc": self.tca.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "los_utc": self.los.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "peak_elevation_utc": (self.peak_time or self.tca).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "clipped_start": self.clipped_start,
+            "clipped_end": self.clipped_end,
             "max_elevation_deg": round(self.max_elevation_deg, 4),
             "duration_s": round(self.duration_s, 2),
             "threshold_deg": self.threshold_deg,
@@ -49,6 +55,10 @@ def _bisect_crossing(
     tol_s: float = 0.05,
 ) -> datetime:
     """在 [t_lo, t_hi] 内找 func=0，要求 f(t_lo) 与 f(t_hi) 异号。"""
+    if f_lo == 0:
+        return t_lo
+    if func(t_hi) == 0:
+        return t_hi
     while (t_hi - t_lo).total_seconds() > tol_s:
         mid = t_lo + (t_hi - t_lo) / 2
         f_mid = func(mid)
@@ -91,6 +101,8 @@ def bisect_zero(
     tol_s: float = 0.02,
 ) -> datetime:
     """二分求 func=0；要求两端异号。用于以距离变化率定位 TCA。"""
+    if not np.isfinite(tol_s) or tol_s < 1e-6:
+        raise ValueError("tol_s must be at least one microsecond")
     f_lo = func(t_lo)
     f_hi = func(t_hi)
     if f_lo == 0:
@@ -115,10 +127,11 @@ def find_passes(
     threshold_deg: float = 0.0,
     evaluator: Callable[[datetime], float] | None = None,
     tol_s: float = 0.05,
+    *, range_rate: Callable[[datetime], float] | None = None,
 ) -> List[Pass]:
     """从等间隔仰角序列中提取过境。
 
-    ``evaluator`` 给出时用于细化边界与 TCA（推荐传真实的仰角函数）；
+    ``evaluator`` 给出时用于细化边界与仰角峰值（推荐传真实的仰角函数）；
     否则用线性插值近似。
     """
     if len(times) != len(elevations):
@@ -126,6 +139,11 @@ def find_passes(
     if len(times) < 2:
         return []
 
+    if not np.isfinite(tol_s) or tol_s < 1e-6:
+        raise ValueError("tol_s must be at least one microsecond")
+    grid = np.array([(t - times[0]).total_seconds() for t in times])
+    if np.any(np.diff(grid) <= 0):
+        raise ValueError("times must increase strictly")
     elev = np.asarray(elevations, dtype=float)
     above = elev >= threshold_deg
 
@@ -135,7 +153,6 @@ def find_passes(
         # 线性插值兜底
         t0 = times[0]
         x = (when - t0).total_seconds()
-        grid = np.array([(t - t0).total_seconds() for t in times])
         return float(np.interp(x, grid, elev))
 
     passes: List[Pass] = []
@@ -152,32 +169,42 @@ def find_passes(
         i += 1
 
         # AOS：在 [start-1, start] 之间
-        if start > 0:
+        left = start == 0 or not np.isfinite(elev[start - 1])
+        right = end == n - 1 or not np.isfinite(elev[end + 1])
+        if not left:
             f_lo = value(times[start - 1]) - threshold_deg
             aos = _bisect_crossing(
                 lambda t: value(t) - threshold_deg,
                 times[start - 1], times[start], f_lo, tol_s,
             )
         else:
-            aos = times[0]
+            aos = times[start]
 
         # LOS：在 [end, end+1] 之间
-        if end + 1 < n:
+        if not right:
             f_lo = value(times[end]) - threshold_deg
             los = _bisect_crossing(
                 lambda t: value(t) - threshold_deg,
                 times[end], times[end + 1], f_lo, tol_s,
             )
         else:
-            los = times[-1]
+            los = times[end]
 
-        # TCA：黄金分割
-        if end > start and los > aos:
-            tca, max_elev = _golden_max(value, aos, los, tol_s)
-        else:
-            k = start + int(np.argmax(elev[start:end + 1]))
-            tca, max_elev = times[k], float(elev[k])
-        passes.append(Pass(aos, tca, los, max_elev, threshold_deg))
+        # Maximize elevation independently, including a peak at a clipped edge.
+        k = start + int(np.argmax(elev[start:end + 1]))
+        candidates = [(times[k], float(elev[k]))]
+        if evaluator is not None and los > aos:
+            candidates.append(_golden_max(value, aos, los, tol_s))
+        peak, max_elev = max(candidates, key=lambda pair: pair[1])
+        closest = peak
+        if range_rate is not None:
+            if range_rate(aos) >= 0:
+                closest = aos
+            elif range_rate(los) <= 0:
+                closest = los
+            else:
+                closest = bisect_zero(range_rate, aos, los)
+        passes.append(Pass(aos, closest, los, max_elev, threshold_deg, peak, left, right))
     return passes
 
 

@@ -64,6 +64,8 @@ class Station:
             raise ValueError(f"地面站格式应为 lat,lon[,alt_m]：{text!r}")
         lat, lon = float(parts[0]), float(parts[1])
         alt = float(parts[2]) if len(parts) > 2 else 0.0
+        if not np.isfinite(alt):
+            raise ValueError("站高必须是有限值")
         if not -90.0 <= lat <= 90.0:
             raise ValueError(f"纬度超出范围：{lat}")
         if not -180.0 <= lon <= 180.0:
@@ -179,12 +181,13 @@ def gmst_rad_many(times) -> np.ndarray:
     return _gmst_rad_from_jd(jd)
 
 
-def teme_to_ecef(r_teme_km, v_teme_km_s, when: datetime):
+def teme_to_ecef(r_teme_km, v_teme_km_s, when):
     """TEME → ECEF，同时把速度从惯性系转到地固系。
 
     v_ecef = R3(θ)·v_teme − ω×r_ecef，其中 ω×r = (−ω·y, ω·x, 0)。
     """
-    theta = gmst_rad(when)
+    # Accept both a scalar epoch and one epoch per row of a state array.
+    theta = gmst_rad(when) if isinstance(when, datetime) else gmst_rad_many(when)
     c, s = np.cos(theta), np.sin(theta)
     r = np.asarray(r_teme_km, dtype=float)
     x = c * r[..., 0] + s * r[..., 1]
@@ -239,13 +242,19 @@ def look_angles(
     ratio = np.divide(up, distance, out=np.zeros_like(up), where=safe)
     elevation = np.where(safe, np.degrees(np.arcsin(np.clip(ratio, -1.0, 1.0))), 90.0)
     azimuth = np.mod(np.degrees(np.arctan2(east, north)), 360.0)
-    azimuth = np.where(np.isclose(azimuth, 360.0, atol=1e-9), 0.0, azimuth)
+    azimuth = np.where(np.isclose(azimuth, 360.0, atol=1e-9, rtol=0.0), 0.0, azimuth)
     if v_sat_ecef_km_s is None:
         range_rate = np.zeros_like(distance)
     else:
         v = np.asarray(v_sat_ecef_km_s, dtype=float)
         dot = np.sum(d * v, axis=-1)
         range_rate = np.divide(dot, distance, out=np.zeros_like(dot), where=safe)
+    # A missing orbit has no direction or radial velocity. Keep it separate
+    # from the finite zero-distance convention used at the station itself.
+    valid = np.isfinite(distance)
+    elevation = np.where(valid, elevation, np.nan)
+    azimuth = np.where(valid, azimuth, np.nan)
+    range_rate = np.where(valid, range_rate, np.nan)
     if np.ndim(elevation) == 0:
         return LookAngles(
             float(elevation), float(azimuth), float(distance), float(range_rate)

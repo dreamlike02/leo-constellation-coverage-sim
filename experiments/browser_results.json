@@ -1,0 +1,90 @@
+{
+  "version": "159.0.8154.113",
+  "delays": [
+    265,
+    170,
+    250,
+    199,
+    142,
+    180,
+    172,
+    209
+  ],
+  "drags": [
+    {
+      "name": "OneWeb",
+      "index": 50,
+      "ms": 137
+    },
+    {
+      "name": "OneWeb",
+      "index": 98,
+      "ms": 125
+    },
+    {
+      "name": "OneWeb",
+      "index": 144,
+      "ms": 120
+    },
+    {
+      "name": "OneWeb",
+      "index": 99,
+      "ms": 131
+    },
+    {
+      "name": "OneWeb",
+      "index": 55,
+      "ms": 137
+    },
+    {
+      "name": "Iridium",
+      "index": 50,
+      "ms": 237
+    },
+    {
+      "name": "Iridium",
+      "index": 98,
+      "ms": 157
+    },
+    {
+      "name": "Iridium",
+      "index": 144,
+      "ms": 147
+    },
+    {
+      "name": "Iridium",
+      "index": 99,
+      "ms": 180
+    },
+    {
+      "name": "Iridium",
+      "index": 55,
+      "ms": 141
+    },
+    {
+      "name": "Starlink",
+      "index": 50,
+      "ms": 163
+    },
+    {
+      "name": "Starlink",
+      "index": 98,
+      "ms": 185
+    },
+    {
+      "name": "Starlink",
+      "index": 144,
+      "ms": 180
+    },
+    {
+      "name": "Starlink",
+      "index": 99,
+      "ms": 239
+    },
+    {
+      "name": "Starlink",
+      "index": 55,
+      "ms": 220
+    }
+  ]
+}

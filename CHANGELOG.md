@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Separated peak elevation from closest approach and added Doppler rate, clipped-pass flags and shared tracking code.
+- Batched station geometry and coverage, handled propagation errors and station height, and added elevation histograms and multi-constellation grid export.
+- Replaced the Starlink display limit with full-catalogue playback and synchronized the dashboard controls.
+- Added reproducible reference checks, a short-pass example, exact OneWeb subset bounds and browser timings.
+
 ## 2026-12-22 — Public repository cleanup
 
 - Exported the simulator into a standalone public repository.

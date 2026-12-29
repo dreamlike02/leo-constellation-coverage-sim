@@ -55,7 +55,7 @@ def test_callback_matches_backend():
     expected = int((m5.DATA["oneweb"].elev[:, index] >= threshold).sum())
     assert displayed == expected
     assert len(map_fig.data) > 50
-    assert len(heat_fig.data) > 50
+    assert heat_fig.data[0].type == "heatmap"
     assert len(series_fig.data) >= 1
     assert isinstance(table, list)
     assert "UTC" in label
@@ -83,8 +83,39 @@ def test_backend_single_time_agrees():
     index = 20
     times = [m5.TIMES[index]]
     result = coverage_at_points(
-        m5.RAW["oneweb"], times, [22.5], [114.0], 0.0
+        m5.RAW["oneweb"], times, [22.5], [114.0], 0.0, alt_m=10.0
     )
     expected = int(result.counts[0][0])
     _, _, _, kpi, _, _ = m5.update_view("oneweb", index, 0.0)
     assert int(kpi[0].children[1].children) == expected
+
+
+@pytest.mark.parametrize("key,threshold", [("iridium", 30), ("oneweb", 10), ("starlink", 20)])
+def test_full_catalog_and_synchronized_views(key, threshold):
+    from spg.coverage import coverage_at_points
+    data = m5.DATA[key]
+    assert len(data.records) == len(m5.RAW[key])
+    world, heat, line, cards, rows, label, title = m5.render(key, 217, threshold)
+    expected = coverage_at_points(data.records, m5.TIMES, [m5.GRID_LATS[0]], [m5.GRID_LONS[0]],
+                                  threshold, alt_m=m5.STATION.alt_m)
+    assert heat.data[0].z[0,0] == pytest.approx(expected.mean_visible[0])
+    assert m5.NAMES[key] in heat.layout.title.text
+    assert int(cards[0].children[1].children) == line.data[0].y[217]
+    if key == "oneweb":
+        assert line.data[0].y[217] == 19
+    assert data.names[0] in title and str(threshold) in title
+    assert len(rows) == len(data.track.passes(threshold))
+    assert all(float(row["最大仰角"][:-1]) >= threshold for row in rows)
+    assert "10:41:21 UTC" in label
+    assert "UTC" in world.layout.title.text
+
+
+def test_no_visible_satellite_and_playback():
+    import numpy as np
+    i = int(np.flatnonzero(m5.DATA["iridium"].count_series(30) == 0)[0])
+    cards = m5.update_view("iridium", i, 30)[3]
+    assert cards[0].children[1].children == "0"
+    assert cards[2].children[1].children == "—"
+    assert m5.advance(1, m5.N_TIMES-1) == 0
+    assert not m5.toggle_play(1, True)[0]
+    assert m5.toggle_play(2, False)[0]

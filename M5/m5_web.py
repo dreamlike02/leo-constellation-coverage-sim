@@ -5,7 +5,7 @@
 - **完全离线**：不加载任何在线地图瓦片/字体/CDN；世界陆地轮廓来自随项目
   提交的 Natural Earth 110m GeoJSON，用 Plotly 多边形绘制；
 - 卫星位置、仰角、可见颗数全部由本地 M1–M4 代码实时计算；
-- Starlink 为交互流畅只取前 2000 颗（界面与报告均注明）。
+- 三个星座均使用完整目录。
 
 运行：
     python M5\\m5_web.py            # http://127.0.0.1:8050
@@ -18,6 +18,7 @@ import argparse
 import json
 import sys
 from datetime import timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -32,13 +33,12 @@ import plotly.graph_objects as go  # noqa: E402
 
 from spg.catalogue import load_constellation  # noqa: E402
 from spg.coverage import (  # noqa: E402
-    coverage_at_points, elevation_deg, grid_points, satellite_ecef_positions,
+    regional_means, station_elevations, grid_points, satellite_ecef_positions,
 )
 from spg.geometry import (  # noqa: E402
-    DEFAULT_STATION, Station, ecef_to_geodetic, geodetic_to_ecef,
+    DEFAULT_STATION, Station, ecef_to_geodetic,
 )
-from spg.passes import find_passes  # noqa: E402
-from spg.propagate import SGP4Propagator  # noqa: E402
+from spg.tracking import Track  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
@@ -49,10 +49,7 @@ HOURS = 24.0
 STEP_S = 300.0
 N_TIMES = int(HOURS * 3600 / STEP_S) + 1
 
-#: 为交互流畅，Starlink 只取前 N 颗；Iridium/OneWeb 全量。
-SAT_LIMIT = {"iridium": None, "oneweb": None, "starlink": 2000}
-
-COLORS = {"iridium": "#1f77b4", "oneweb": "#2ca02c", "starlink": "#ff7f0e"}
+COLORS = {"iridium": "#2460ae", "oneweb": "#008671", "starlink": "#c86011"}
 
 
 def _load_land():
@@ -87,296 +84,184 @@ def _load_land():
 LAND_TRACES = _load_land()
 
 
+GRID_LATS, GRID_LONS = grid_points(18.0, 28.0, 105.0, 122.0, 2.0)
+
+
 class ConstellationData:
-    """一个星座在 24 h / 5 min 网格上的预计算数据。"""
+    """One full catalogue, sampled every five minutes. Events use a separate 10 s grid."""
 
-    def __init__(self, key: str, times, records=None):
+    def __init__(self, key, times, records):
         self.key = key
-        self.times = times
-        records = records if records is not None else load_constellation(key)
-        limit = SAT_LIMIT.get(key)
-        self.records = records[:limit] if limit else records
-        self.positions = satellite_ecef_positions(self.records, times)  # (N,T,3)
-        lat, lon, alt = ecef_to_geodetic(self.positions)
-        self.lat, self.lon, self.alt = lat, lon, alt
-        station_ecef = STATION.ecef_km
-        lat_r, lon_r = np.radians(STATION.lat_deg), np.radians(STATION.lon_deg)
-        up = np.array([
-            np.cos(lat_r) * np.cos(lon_r),
-            np.cos(lat_r) * np.sin(lon_r),
-            np.sin(lat_r),
-        ])
-        self.elev = elevation_deg(self.positions, station_ecef, up)  # (N,T)
-        self.names = [r.name for r in self.records]
-        self.norad = [r.norad_id for r in self.records]
-        self.passes = self._pass_table()
+        self.records = records
+        self.positions = satellite_ecef_positions(records, times)
+        self.elev = station_elevations(self.positions, *DEFAULT_STATION)
+        self.names = [r.name for r in records]
+        self.region = regional_means(self.positions, GRID_LATS, GRID_LONS, STATION.alt_m)
+        fine = [times[0] + timedelta(seconds=i * 10) for i in range(8641)]
+        self.track = Track(records[0], fine, STATION)
 
-    def _pass_table(self):
-        """用第一颗卫星单独做一次 60 s 精细扫描，生成过境表。"""
-        record = self.records[0]
-        prop = SGP4Propagator(record)
-        start = self.times[0]
-        fine = [start + timedelta(seconds=60 * i) for i in range(1441)]
-        elevs = []
-        for when in fine:
-            state = prop.propagate(when)
-            if not state.ok:
-                elevs.append(-90.0)
-                continue
-            # 复用单点几何
-            from spg.geometry import look_angles, teme_to_ecef
-            r, v = teme_to_ecef(state.position_km, state.velocity_km_s, when)
-            elevs.append(look_angles(r, v, STATION).elevation_deg)
-        passes = find_passes(fine, elevs, threshold_deg=0.0,
-                             evaluator=None, tol_s=1.0)
-        rows = []
-        for p in passes:
-            rows.append({
-                "AOS (UTC)": p.aos.strftime("%m-%d %H:%M:%S"),
-                "TCA (UTC)": p.tca.strftime("%m-%d %H:%M:%S"),
-                "LOS (UTC)": p.los.strftime("%m-%d %H:%M:%S"),
-                "最大仰角": f"{p.max_elevation_deg:.1f}°",
-                "时长": f"{p.duration_s/60:.1f} min",
-            })
-        return rows
+    @lru_cache(maxsize=93)
+    def pass_table(self, threshold):
+        return [{
+            "AOS (UTC)": p.aos.strftime("%d %H:%M:%S"),
+            "TCA (UTC)": p.tca.strftime("%d %H:%M:%S"),
+            "LOS (UTC)": p.los.strftime("%d %H:%M:%S"),
+            "最大仰角": f"{p.max_elevation_deg:.1f}°",
+            "时长": f"{p.duration_s/60:.1f} min",
+        } for p in self.track.passes(threshold)]
 
-    def visible_mask(self, index: int, threshold: float) -> np.ndarray:
+    @property
+    def passes(self):
+        return self.pass_table(0)
+
+    def visible_mask(self, index, threshold):
         return self.elev[:, index] >= threshold
 
-    def count_series(self, threshold: float) -> np.ndarray:
+    def count_series(self, threshold):
         return np.sum(self.elev >= threshold, axis=0)
 
 
-def _times(start):
-    return [start + timedelta(seconds=STEP_S * i) for i in range(N_TIMES)]
-
-
 def build_data():
-    keys = ["iridium", "oneweb", "starlink"]
-    raw = {k: load_constellation(k) for k in keys}
-    start = max(r.epoch for recs in raw.values() for r in recs)
-    times = _times(start)
-    data = {k: ConstellationData(k, times, raw[k]) for k in keys}
+    raw = {k: load_constellation(k, offline=True) for k in COLORS}
+    start = max(r.epoch for records in raw.values() for r in records)
+    times = [start + timedelta(seconds=STEP_S * i) for i in range(N_TIMES)]
+    data = {k: ConstellationData(k, times, records) for k, records in raw.items()}
     return start, times, data, raw
 
 
-print("M5: 预计算三星座 24h 数据（首次启动约需数秒）...", flush=True)
+print("M5: 预计算三星座 24 h 数据…", flush=True)
 START, TIMES, DATA, RAW = build_data()
+NAMES = {"iridium": "Iridium", "oneweb": "OneWeb", "starlink": "Starlink"}
 print(f"M5: 数据就绪，起点 {START.isoformat()}", flush=True)
-
-# 区域覆盖（OneWeb，2° 网格，5 min 步长）
-GRID_LATS, GRID_LONS = grid_points(18.0, 28.0, 105.0, 122.0, 2.0)
-REGION = coverage_at_points(RAW["oneweb"], TIMES, GRID_LATS, GRID_LONS, 0.0)
-
-app = Dash(__name__, title="低轨星座覆盖仿真 M5", update_title=None)
+app = Dash(__name__, title="低轨星座覆盖分析 | 深圳", update_title=None)
 server = app.server
 
-CARD_STYLE = {
-    "display": "inline-block", "width": "23%", "margin": "0 1% 0 0",
-    "padding": "10px 14px", "background": "#ffffff", "borderRadius": "10px",
-    "boxShadow": "0 1px 4px rgba(0,0,0,0.12)", "verticalAlign": "top",
-}
 
-app.layout = html.Div(
-    style={"fontFamily": "Segoe UI, Microsoft YaHei, sans-serif",
-           "background": "#f4f6f9", "padding": "18px 22px", "color": "#1c2733"},
-    children=[
-        html.H1("低轨卫星星座实时覆盖仿真系统", style={"margin": "0 0 4px 0"}),
-        html.Div(
-            "主题一 M5 · 离线视图（不加载在线地图瓦片） · 数据快照 "
-            f"{START.strftime('%Y-%m-%d')} · 深圳 22.5°N, 114.0°E",
-            style={"color": "#5b6b7c", "marginBottom": "14px"},
-        ),
-        html.Div(
-            style={"display": "flex", "gap": "18px", "alignItems": "flex-end",
-                   "flexWrap": "wrap", "marginBottom": "12px"},
-            children=[
-                html.Div([
-                    html.Label("星座"),
-                    dcc.Dropdown(
-                        id="const", value="oneweb", clearable=False,
-                        options=[
-                            {"label": "Iridium（80）", "value": "iridium"},
-                            {"label": "OneWeb（651）", "value": "oneweb"},
-                            {"label": "Starlink（前 2000）", "value": "starlink"},
-                        ],
-                        style={"width": "210px"},
-                    ),
-                ]),
-                html.Div([
-                    html.Label("仰角门限：0°"),
-                    dcc.Slider(id="elev", min=0, max=30, step=1, value=0,
-                               marks={0: "0°", 10: "10°", 20: "20°", 30: "30°"},
-                               tooltip={"placement": "bottom"}),
-                ], style={"width": "320px"}),
-                html.Div([
-                    html.Label("时间（UTC）"),
-                    dcc.Slider(
-                        id="time", min=0, max=N_TIMES - 1, step=1, value=0,
-                        marks={i: f"{i//12:02d}:00" for i in range(0, N_TIMES, 24)},
-                        tooltip={"placement": "bottom"},
-                    ),
-                ], style={"flex": "1", "minWidth": "360px"}),
-                html.Button("▶ 播放", id="play", n_clicks=0,
-                            style={"padding": "8px 14px", "cursor": "pointer"}),
-                dcc.Interval(id="tick", interval=1200, disabled=True),
-            ],
-        ),
-        html.Div(id="kpi", style={"marginBottom": "12px"}),
-        html.Div(
-            style={"display": "flex", "gap": "14px", "flexWrap": "wrap"},
-            children=[
-                html.Div(dcc.Graph(id="map", style={"height": "520px"}),
-                         style={"flex": "2 1 620px", "background": "#fff",
-                                "borderRadius": "10px", "padding": "6px"}),
-                html.Div([
-                    dcc.Graph(id="heat", style={"height": "330px"}),
-                    dash_table.DataTable(
-                        id="pass-table",
-                        columns=[{"name": c, "id": c} for c in
-                                 ["AOS (UTC)", "TCA (UTC)", "LOS (UTC)", "最大仰角", "时长"]],
-                        data=[],
-                        style_cell={"fontSize": 11, "padding": "3px 5px",
-                                    "textAlign": "center"},
-                        style_header={"fontWeight": "bold", "fontSize": 11},
-                        style_table={"maxHeight": "170px", "overflowY": "auto"},
-                    ),
-                ], style={"flex": "1 1 360px", "background": "#fff",
-                          "borderRadius": "10px", "padding": "8px"}),
-            ],
-        ),
-        html.Div(dcc.Graph(id="series", style={"height": "260px"}),
-                 style={"marginTop": "14px", "background": "#fff",
-                        "borderRadius": "10px", "padding": "6px"}),
-        html.Div(id="time-label", style={"marginTop": "8px", "color": "#5b6b7c"}),
-    ],
-)
+def graph(name, height):
+    return dcc.Graph(id=name, style={"height": f"{height}px"},
+                     config={"displayModeBar": False, "responsive": True})
 
 
-def _base_map(title: str, extra_traces):
-    fig = go.Figure(data=LAND_TRACES + extra_traces)
-    fig.update_layout(
-        title=title,
-        margin=dict(l=10, r=10, t=40, b=10),
-        xaxis=dict(range=[-180, 180], showgrid=True, zeroline=False,
-                   title="Longitude [deg]"),
-        yaxis=dict(range=[-90, 90], showgrid=True, zeroline=False,
-                   title="Latitude [deg]", scaleanchor="x", scaleratio=1),
-        showlegend=False,
-        paper_bgcolor="white",
-        plot_bgcolor="white",
-    )
-    return fig
-
-
-@app.callback(
-    Output("map", "figure"),
-    Output("heat", "figure"),
-    Output("series", "figure"),
-    Output("kpi", "children"),
-    Output("pass-table", "data"),
-    Output("time-label", "children"),
-    Input("const", "value"),
-    Input("time", "value"),
-    Input("elev", "value"),
-)
-def update_view(const, index, threshold):
-    data = DATA[const]
-    when = TIMES[int(index)]
-    visible = data.visible_mask(int(index), threshold)
-
-    # ---- 地图 ----
-    sat_trace = go.Scattergl(
-        x=data.lon[:, index], y=data.lat[:, index], mode="markers",
-        marker=dict(
-            size=np.where(visible, 5, 3),
-            color=np.where(visible, COLORS[const], "rgba(160,160,160,0.35)"),
-        ),
-        text=[f"{n} (#{i})" for n, i in zip(data.names, data.norad)],
-        hoverinfo="text", name="satellites",
-    )
-    station_trace = go.Scatter(
-        x=[STATION.lon_deg], y=[STATION.lat_deg], mode="markers+text",
-        marker=dict(symbol="star", size=14, color="#d62728"),
-        text=["深圳"], textposition="top center", hoverinfo="text",
-        name="station",
-    )
-    map_fig = _base_map(
-        f"{const.upper()} sub-satellite points · {when.strftime('%Y-%m-%d %H:%M UTC')}",
-        [sat_trace, station_trace],
-    )
-
-    # ---- 区域热力图 ----
-    heat_trace = go.Scatter(
-        x=REGION.lon_deg, y=REGION.lat_deg, mode="markers",
-        marker=dict(
-            size=13, color=REGION.mean_visible, colorscale="Viridis",
-            showscale=True, colorbar=dict(title="颗"),
-            line=dict(width=0),
-        ),
-        text=[f"{la:.0f}N {lo:.0f}E：{v:.1f} 颗" for la, lo, v in
-              zip(REGION.lat_deg, REGION.lon_deg, REGION.mean_visible)],
-        hoverinfo="text",
-    )
-    heat_fig = _base_map("OneWeb 区域平均可见数（24 h，2° 网格）", [heat_trace])
-    heat_fig.update_layout(height=330, margin=dict(l=5, r=5, t=36, b=5))
-
-    # ---- 可见颗数时间序列 ----
-    series = data.count_series(threshold)
-    series_fig = go.Figure()
-    series_fig.add_trace(go.Scatter(
-        x=[(t - TIMES[0]).total_seconds() / 3600.0 for t in TIMES],
-        y=series, mode="lines", line=dict(color=COLORS[const], width=1.6),
-        name="visible",
-    ))
-    series_fig.add_vline(x=(when - TIMES[0]).total_seconds() / 3600.0,
-                         line_dash="dash", line_color="#d62728")
-    series_fig.update_layout(
-        title=f"{const.upper()} 可见颗数（仰角 ≥ {threshold}°）",
-        xaxis_title="Hours since window start", yaxis_title="Satellites",
-        margin=dict(l=40, r=10, t=40, b=30), height=260,
-        paper_bgcolor="white", plot_bgcolor="white", showlegend=False,
-    )
-
-    # ---- KPI ----
-    count = int(visible.sum())
-    if count:
-        idx = int(np.argmax(data.elev[:, index]))
-        best_elev = float(data.elev[idx, index])
-        best_name = data.names[idx]
-        d = data.positions[:, index, :] - STATION.ecef_km
-        ranges = np.linalg.norm(d, axis=1)
-        nearest = int(np.argmin(ranges))
-        kpi = [
-            _card("可见卫星数", f"{count}", f"仰角 ≥ {threshold}°"),
-            _card("最高仰角", f"{best_elev:.1f}°", best_name),
-            _card("最近卫星", f"{ranges[nearest]:.0f} km", data.names[nearest]),
-            _card("星座规模", f"{len(data.records)}", data.key.upper()),
-        ]
-    else:
-        kpi = [
-            _card("可见卫星数", "0", f"仰角 ≥ {threshold}°"),
-            _card("最高仰角", "—", ""),
-            _card("最近卫星", "—", ""),
-            _card("星座规模", f"{len(data.records)}", data.key.upper()),
-        ]
-
-    label = (f"当前时刻：{when.strftime('%Y-%m-%d %H:%M:%S')} UTC　|　"
-             f"窗口：{TIMES[0].strftime('%m-%d %H:%M')} – "
-             f"{TIMES[-1].strftime('%m-%d %H:%M')} UTC　|　"
-             f"过境表：{data.names[0]}")
-    return map_fig, heat_fig, series_fig, kpi, data.passes, label
+app.layout = html.Div([
+    html.Header([
+        html.Div([html.Small("ORBIT ANALYSIS   /   SHENZHEN"),
+                  html.H1("低轨卫星星座实时覆盖仿真系统")]),
+        html.Div(["离线视图 · 轨道快照回放", html.Br(),
+                  f"深圳站　22.5° N　114.0° E　10 m　·　{START:%Y-%m-%d}"], className="meta"),
+    ]),
+    html.Section([
+        html.Div([html.Label("星座 · 全量目录"), dcc.Dropdown(
+            id="const", value="oneweb", clearable=False, searchable=False,
+            options=[{"label": f"{NAMES[k]}  ({len(v.records):,})", "value": k}
+                     for k, v in DATA.items()])]),
+        html.Div([html.Label("最低仰角"), dcc.Slider(
+            id="elev", min=0, max=30, step=1, value=0, marks={i: f"{i}°" for i in range(0,31,10)},
+            tooltip={"placement": "bottom"})]),
+        html.Div([html.Label("仿真时间 · UTC"), dcc.Slider(
+            id="time", min=0, max=N_TIMES-1, step=1, value=0,
+            marks={i: TIMES[i].strftime("%H:%M") for i in range(0, N_TIMES, 48)})]),
+        html.Button("▶ 播放", id="play", n_clicks=0),
+        dcc.Interval(id="tick", interval=1200, disabled=True),
+    ], className="controls"),
+    html.Div(id="time-label", className="status"),
+    html.Section(id="kpi", className="cards"),
+    html.Section([
+        html.Div([graph("map", 377), graph("series", 191)], className="panel"),
+        html.Div([graph("heat", 300),
+                  html.H3(id="pass-label"),
+                  dash_table.DataTable(id="pass-table",
+                    columns=[{"name": c, "id": c} for c in
+                             ["AOS (UTC)", "TCA (UTC)", "LOS (UTC)", "最大仰角", "时长"]],
+                    data=[], style_cell={"fontSize": 12, "padding": "7px 3px",
+                        "fontFamily": "inherit", "border": "0", "textAlign": "center"},
+                    style_header={"fontWeight": "bold", "backgroundColor": "#edf4f6"},
+                    style_data_conditional=[{"if":{"row_index":"odd"},"backgroundColor":"#f6f9fb"}],
+                    style_table={"maxHeight": "177px", "overflowY": "auto"}),
+                  html.P("表中时间为日和时分秒。AOS 为升起，TCA 为最近接近，LOS 为落下。"),
+                 ], className="panel"),
+    ], className="plots"),
+    html.Footer("地图与曲线每帧 5 分钟 · 区域图统计 54 个网格点的全天均值 · 过境搜索步长 10 秒 · 仅计算几何可见性")
+], className="dashboard")
 
 
 def _card(title, value, sub):
-    return html.Div(
-        style=CARD_STYLE,
-        children=[
-            html.Div(title, style={"fontSize": "12px", "color": "#5b6b7c"}),
-            html.Div(value, style={"fontSize": "24px", "fontWeight": "600"}),
-            html.Div(sub, style={"fontSize": "11px", "color": "#5b6b7c"}),
-        ],
-    )
+    return html.Div([html.Label(title), html.Strong(value), html.Small(sub)])
+
+
+def _layout(fig, title, **kwargs):
+    fig.update_layout(title=dict(text=title, x=0.035, font=dict(size=15)),
+                      margin=dict(l=45, r=25, t=50, b=38), showlegend=False,
+                      font=dict(family="Segoe UI, Microsoft YaHei, sans-serif", color="#24435c", size=11),
+                      paper_bgcolor="white", plot_bgcolor="#f5f9fb", **kwargs)
+    return fig
+
+
+def update_view(const, index, threshold):
+    index, threshold = int(index), int(threshold)
+    data, when, name = DATA[const], TIMES[index], NAMES[const]
+    visible = data.visible_mask(index, threshold)
+    pos = data.positions[:, index]
+    lat, lon, _ = ecef_to_geodetic(pos)
+    valid = np.isfinite(lat) & np.isfinite(lon)
+    world = go.Figure(data=LAND_TRACES)
+    world.add_trace(go.Scattergl(x=lon[valid & ~visible], y=lat[valid & ~visible],
+                    mode="markers", marker=dict(size=3, color="rgba(81,107,128,0.32)"),
+                    hoverinfo="skip"))
+    world.add_trace(go.Scattergl(x=lon[visible], y=lat[visible], mode="markers",
+                    text=[data.names[i] for i in np.flatnonzero(visible)], hoverinfo="text",
+                    marker=dict(size=6, color=COLORS[const])))
+    world.add_trace(go.Scatter(x=[STATION.lon_deg], y=[STATION.lat_deg], mode="markers+text",
+                    marker=dict(symbol="star", size=13, color="#c02049"), text=["深圳"],
+                    textposition="top center", hoverinfo="text"))
+    _layout(world, f"{name} 星下点　·　彩色为可见卫星　·　{when:%m-%d %H:%M} UTC",
+            xaxis=dict(range=[-180,180], dtick=60, ticksuffix="°", constrain="domain"),
+            yaxis=dict(range=[-90,90], dtick=30, ticksuffix="°", scaleanchor="x", constrain="domain"),
+            uirevision="earth")
+
+    heat = go.Figure(go.Heatmap(x=np.unique(GRID_LONS), y=np.unique(GRID_LATS),
+        z=data.region[threshold].reshape(len(np.unique(GRID_LATS)), -1),
+        colorscale="Viridis", colorbar=dict(thickness=12, tickformat=".2f"),
+        hovertemplate="%{y}°N, %{x}°E<br>平均 %{z:.2f} 颗<extra></extra>"))
+    _layout(heat, f"{name} 南方区域平均可见数　·　≥ {threshold}°",
+            xaxis=dict(ticksuffix="°E", dtick=4, tick0=105),
+            yaxis=dict(ticksuffix="°N", dtick=2))
+
+    series = data.count_series(threshold)
+    chart = go.Figure(go.Scatter(x=TIMES, y=series, mode="lines", fill="tozeroy",
+        line=dict(color=COLORS[const], width=1.6),
+        hovertemplate="%{x|%m-%d %H:%M} UTC · %{y} 颗<extra></extra>"))
+    chart.add_vline(x=when, line_dash="dot", line_color="#c02049")
+    _layout(chart, f"深圳站可见数　·　≥ {threshold}°　·　UTC",
+            xaxis=dict(tickformat="%H:%M"), yaxis=dict(rangemode="tozero"))
+    count = int(visible.sum())
+    best, nearest, best_name, near_name = "—", "—", "无可见卫星", "无可见卫星"
+    if count:
+        idx = int(np.argmax(data.elev[:, index]))
+        best, best_name = f"{data.elev[idx, index]:.1f}°", data.names[idx]
+        ranges = np.linalg.norm(pos - STATION.ecef_km, axis=1)
+        near = int(np.argmin(np.where(visible, ranges, np.inf)))
+        nearest, near_name = f"{ranges[near]:,.0f} km", data.names[near]
+    cards = [
+        _card("当前可见卫星", str(count), f"{name} · 仰角 ≥ {threshold}°"),
+        _card("最高仰角", best, best_name),
+        _card("最近可见卫星", nearest, near_name),
+        _card("24 h 采样覆盖率", f"{np.mean(series > 0):.2%}", f"平均可见 {series.mean():.2f} 颗"),
+    ]
+    label = (f"{when:%Y-%m-%d %H:%M:%S} UTC　 /　{index + 1} of {N_TIMES}　"
+             f"·　窗口 {START:%m-%d %H:%M} 至 {TIMES[-1]:%m-%d %H:%M} UTC")
+    return world, heat, chart, cards, data.pass_table(threshold), label
+
+
+@app.callback(
+    Output("map", "figure"), Output("heat", "figure"), Output("series", "figure"),
+    Output("kpi", "children"), Output("pass-table", "data"), Output("time-label", "children"),
+    Output("pass-label", "children"),
+    Input("const", "value"), Input("time", "value"), Input("elev", "value"),
+)
+def render(const, index, threshold):
+    out = update_view(const, index, threshold)
+    label = f"{DATA[const].names[0]} 过境 · ≥ {threshold}° · {len(out[4])} 次"
+    return (*out, label)
 
 
 @app.callback(
@@ -397,6 +282,7 @@ def toggle_play(n_clicks, disabled):
     Output("time", "value"),
     Input("tick", "n_intervals"),
     State("time", "value"),
+    prevent_initial_call=True,
 )
 def advance(_n, index):
     return (int(index or 0) + 1) % N_TIMES
